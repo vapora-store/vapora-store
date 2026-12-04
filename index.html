@@ -1567,6 +1567,7 @@
       <button class="add-btn" id="adminAuthBtn" type="button" style="margin-top:8px">Unlock Admin Panel</button>
     </div>
     <div id="adminPanel" hidden>
+      <p class="admin-note" id="adminSyncNote" hidden>Server unreachable — you are signed in on this device only, so changes made here stay on this device while offline.</p>
       <div class="admin-stats" id="adminStats"></div>
       <h4 class="admin-h" style="margin-top:18px">Website Analytics</h4>
       <p class="admin-sub">See how many people visit your store</p>
@@ -1654,6 +1655,230 @@
 </div>
 
 <div class="toast" id="toast" role="status"></div>
+
+<script>
+  /* Supabase backend config for the server-backed store (panel edits,
+     reviews and orders shared by ALL visitors). Fill in the Project URL
+     and the anon PUBLIC key only — never any other key. While these stay
+     empty, every server call below fails soft and the store behaves
+     exactly like the plain static store. */
+  window.VAPORA_SUPABASE = { url: 'https://lfvbgysjwwdwmqitxiyo.supabase.co', anonKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxmdmJneXNqd3dkd21xaXR4aXlvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY0MDkxODAsImV4cCI6MjExMTk4NTE4MH0.sg6Tb9pKeExZHHtTFblaqN9GieXRVVTqx2jIjJl_PL4' };
+</script>
+<script>
+/* ============================================================
+   VAPORA store — Supabase sync client (reference implementation)
+   ------------------------------------------------------------
+   Plain fetch, no SDK, no build step. Drop into the store page.
+   Fill in SUPABASE_URL / SUPABASE_ANON_KEY in the page config
+   (window.VAPORA_SUPABASE); until then every call below fails
+   soft and the store behaves EXACTLY as today (built-in catalog,
+   device-local reviews/panel, WhatsApp-only orders).
+
+   Rules for the integration (do not break these):
+   * Every call has a short timeout and try/catch. A down or
+     paused Supabase project must NEVER break the storefront.
+   * The anon key is public by design. Real protection is RLS +
+     the server-side session token (vapora_admin_login).
+   * Built-in product photos ALWAYS win for built-in products:
+     server docs never replace img / gallery / optImgs / groupImg.
+     Only panel-ADDED products take their photo from the server.
+   * Checkout must never wait on the server: placeOrder runs with
+     a 6s timeout and WhatsApp opens either way.
+   ============================================================ */
+(function () {
+  var CFG = (window.VAPORA_SUPABASE || {});
+  var URL = CFG.url || '';            // e.g. https://abcdef.supabase.co
+  var KEY = CFG.anonKey || '';        // anon PUBLIC key (never service_role)
+  var TIMEOUT_MS = 6000;
+
+  function configured() { return !!URL && !!KEY && URL.indexOf('supabase.co') !== -1; }
+
+  function withTimeout(ms) {
+    var c = new AbortController();
+    var t = setTimeout(function () { c.abort(); }, ms || TIMEOUT_MS);
+    return { signal: c.signal, done: function () { clearTimeout(t); } };
+  }
+
+  /* Low-level: GET a PostgREST path, or POST an RPC. Returns parsed
+     JSON, or null on ANY failure (offline, paused project, bad key). */
+  function sb(path, opts) {
+    if (!configured()) return Promise.resolve(null);
+    opts = opts || {};
+    var to = withTimeout(opts.timeoutMs);
+    var headers = { 'apikey': KEY, 'Authorization': 'Bearer ' + KEY, 'Content-Type': 'application/json' };
+    return fetch(URL + path, {
+      method: opts.method || 'GET',
+      headers: headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: to.signal
+    }).then(function (r) {
+      to.done();
+      if (!r.ok) return null;
+      return r.json().catch(function () { return null; });
+    }).catch(function () { to.done(); return null; });
+  }
+
+  function rpc(name, body) {
+    return sb('/rest/v1/rpc/' + name, { method: 'POST', body: body || {} });
+  }
+
+  /* ---------------- public API ---------------- */
+
+  // Whole storefront: { products: [server rows], settings: {...} }
+  function getStorefront() { return rpc('vapora_get_storefront', {}); }
+
+  // Reviews for one product: [{name, stars, text, created_at}]
+  function getReviews(productId) { return rpc('vapora_get_reviews', { p_product_id: productId }); }
+
+  // Post a review (also saved locally by the page, as today).
+  function addReview(productId, name, stars, text) {
+    return rpc('vapora_add_review', { p_product_id: productId, p_name: name, p_stars: stars, p_text: text });
+  }
+
+  // Save the order on the server first; returns {code, total, ...} or null.
+  // NEVER await this without a timeout at the call site.
+  function placeOrder(order) { return rpc('vapora_place_order', { p_order: order }); }
+
+  function trackOrders(phone) { return rpc('vapora_track_orders', { p_phone: phone }); }
+  function getRewards(phone) { return rpc('vapora_get_rewards', { p_phone: phone }); }
+
+  /* ---------------- admin API ---------------- */
+
+  var TOKEN_KEY = 'vapora_admin_token';   // sessionStorage (per tab)
+
+  function getToken() {
+    try { return window.sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+  function setToken(t) {
+    try { if (t) window.sessionStorage.setItem(TOKEN_KEY, t); else window.sessionStorage.removeItem(TOKEN_KEY); } catch (e) {}
+  }
+  function adminStatus() { return rpc('vapora_admin_status', {}); }
+  function adminLogin(password) {
+    return rpc('vapora_admin_login', { p_password: password }).then(function (r) {
+      if (r && r.token) setToken(r.token);
+      return r;
+    });
+  }
+  function adminSetPassword(password) {
+    return rpc('vapora_admin_set_password', { p_password: password }).then(function (r) {
+      if (r && r.token) setToken(r.token);
+      return r;
+    });
+  }
+  function adminChangePassword(currentPw, newPw) {
+    return rpc('vapora_admin_change_password', { p_token: getToken(), p_current: currentPw, p_new: newPw });
+  }
+  function adminLogout() {
+    var t = getToken();
+    setToken('');
+    return t ? rpc('vapora_admin_logout', { p_token: t }) : Promise.resolve({ ok: true });
+  }
+  function adminGetCatalog() { return rpc('vapora_admin_get_catalog', { p_token: getToken() }); }
+  function adminUpdateProduct(id, patch) { return rpc('vapora_admin_update_product', { p_token: getToken(), p_id: id, p_patch: patch }); }
+  function adminAddProduct(product) { return rpc('vapora_admin_add_product', { p_token: getToken(), p_product: product }); }
+  function adminDeleteProduct(id) { return rpc('vapora_admin_delete_product', { p_token: getToken(), p_id: id }); }
+  function adminGetOrders() { return rpc('vapora_admin_get_orders', { p_token: getToken() }); }
+  function adminUpdateOrder(orderId, status, confirmedBy) {
+    return rpc('vapora_admin_update_order', { p_token: getToken(), p_order_id: orderId, p_status: status, p_confirmed_by: confirmedBy });
+  }
+  function adminGetSettings() { return rpc('vapora_admin_get_settings', { p_token: getToken() }); }
+  function adminUpdateSettings(patch) { return rpc('vapora_admin_update_settings', { p_token: getToken(), p_patch: patch }); }
+
+  /* ---------------- catalog merge ----------------
+     Server rows overlay the built-in PRODUCTS array:
+     - known id: server price/stock/badge/hidden/options/desc win;
+       photos (img/gallery/optImgs/groupImg/alt) ALWAYS stay built-in.
+     - unknown id: a panel-added product; used as-is (photo from doc.img).
+     - built-in id missing from a SUCCESSFUL server fetch: deleted
+       in the panel -> dropped. (Never prune on a failed fetch.) */
+  function serverOptionsToStrings(options) {
+    return (options || []).map(function (o) { return typeof o === 'string' ? o : o.name; });
+  }
+  function serverOptionsOut(options) {
+    return (options || []).filter(function (o) { return o && o.out; }).map(function (o) { return o.name; });
+  }
+  function mergeServerCatalog(builtin, serverRows) {
+    var byId = {};
+    builtin.forEach(function (p) { byId[p.id] = p; });
+    var seen = {};
+    var out = builtin.slice();
+    serverRows.forEach(function (row) {
+      var doc = row.doc || {};
+      seen[row.id] = true;
+      var b = byId[row.id];
+      if (b) {
+        b.name = row.name; b.pmin = row.pmin; b.pmax = row.pmax;
+        b.stock = row.stock; b.badge = row.badge; b.hidden = !!row.hidden;
+        b.cat = row.cat || b.cat;
+        b.options = serverOptionsToStrings(row.options);
+        b.optOut = serverOptionsOut(row.options);
+        if (doc.flavor) b.flavor = doc.flavor;
+        if (doc.spec) b.spec = doc.spec;
+        if (doc.desc) b.desc = doc.desc;
+        if (doc.specs) b.specs = doc.specs;
+        if (doc.tags) b.tags = doc.tags;
+        if (doc.optLabel) b.optLabel = doc.optLabel;
+      } else {
+        out.push({
+          id: row.id, name: row.name, pmin: row.pmin, pmax: row.pmax,
+          stock: row.stock, badge: row.badge, hidden: !!row.hidden,
+          cat: row.cat || ['pods'],
+          flavor: doc.flavor || '', spec: doc.spec || '', desc: doc.desc || '',
+          specs: doc.specs || [], tags: doc.tags || [], optLabel: doc.optLabel || 'Option',
+          options: serverOptionsToStrings(row.options),
+          optOut: serverOptionsOut(row.options),
+          img: doc.img || '', gallery: doc.gallery || null,
+          optImgs: doc.optImgs || null, groupImg: doc.groupImg || '',
+          alt: doc.alt || row.name
+        });
+      }
+    });
+    return out.filter(function (p) { return seen[p.id]; });
+  }
+
+  /* ---------------- reviews merge ----------------
+     Server reviews first, then this device's local reviews that
+     are not already on the server (matched by name + text). */
+  function mergeReviews(serverList, localList) {
+    var server = serverList || [];
+    var seen = {};
+    server.forEach(function (r) { seen[(r.name || '') + '|' + (r.text || '')] = true; });
+    var merged = server.map(function (r) {
+      return { s: r.stars, n: r.name, t: r.text, at: r.created_at };
+    });
+    (localList || []).forEach(function (r) {
+      if (!seen[(r.n || '') + '|' + (r.t || '')]) merged.push(r);
+    });
+    return merged;
+  }
+
+  window.VaporaServer = {
+    configured: configured,
+    getStorefront: getStorefront,
+    getReviews: getReviews,
+    addReview: addReview,
+    placeOrder: placeOrder,
+    trackOrders: trackOrders,
+    getRewards: getRewards,
+    adminStatus: adminStatus,
+    adminLogin: adminLogin,
+    adminSetPassword: adminSetPassword,
+    adminChangePassword: adminChangePassword,
+    adminLogout: adminLogout,
+    adminGetCatalog: adminGetCatalog,
+    adminUpdateProduct: adminUpdateProduct,
+    adminAddProduct: adminAddProduct,
+    adminDeleteProduct: adminDeleteProduct,
+    adminGetOrders: adminGetOrders,
+    adminUpdateOrder: adminUpdateOrder,
+    adminGetSettings: adminGetSettings,
+    adminUpdateSettings: adminUpdateSettings,
+    getToken: getToken,
+    mergeServerCatalog: mergeServerCatalog,
+    mergeReviews: mergeReviews
+  };
+})();
+</script>
 
 <script>
 (function(){
@@ -1885,9 +2110,28 @@
     if(!userReviews[id]) userReviews[id] = [];
     userReviews[id].unshift({ s: stars, n: (name || "").slice(0, 40), t: text.slice(0, 400) });
     saveUserReviews();
+    /* the same review also goes to the server, so every visitor sees it —
+       fire-and-forget: if the server is off or unreachable, the local
+       review above is kept exactly as before */
+    if(serverConfigured()){
+      try { window.VaporaServer.addReview(id, (name || "").slice(0, 40), stars, text.slice(0, 400)); } catch(e) {}
+    }
+  }
+  /* reviews fetched from the server, per product id (raw server rows);
+     displayed merged with this device's own reviews — server first */
+  var serverReviewsRaw = {};
+  function reviewsFor(id){
+    if(serverReviewsRaw[id] && window.VaporaServer) return window.VaporaServer.mergeReviews(serverReviewsRaw[id], userReviews[id] || []);
+    return userReviews[id] || [];
+  }
+  function fetchServerReviews(id){
+    if(!serverConfigured()) return;
+    window.VaporaServer.getReviews(id).then(function(list){
+      if(list){ serverReviewsRaw[id] = list; renderProducts(); }
+    }).catch(function(){});
   }
   function cardReviewsHtml(p){
-    var mine = userReviews[p.id] || [];
+    var mine = reviewsFor(p.id);
     var open = !!openReviews[p.id];
     var count = mine.length;
     var html = '<div class="crev">'
@@ -1977,7 +2221,7 @@
   }
   /* ratings come only from reviews posted on this page */
   function ratingOf(p){
-    var mine = userReviews[p.id] || [];
+    var mine = reviewsFor(p.id);
     if(!mine.length) return null;
     var sum = 0; mine.forEach(function(rv){ sum += rv.s; });
     return { avg: sum / mine.length, count: mine.length };
@@ -2520,8 +2764,30 @@
     lines.push("", sourceLine(null), "", "Subtotal: " + ((t.total === 0 && t.unpriced) ? "Price on WhatsApp" : fmt(t.total) + (t.saved > 0 ? " (was " + fmt(t.was) + " — you save " + fmt(t.saved) + ")" : "") + (t.unpriced ? " + items priced on WhatsApp" : "")), "Delivery: " + (fee === 0 ? "FREE" : fmt(fee)), "*Total: " + ((t.total === 0 && t.unpriced) ? "please confirm" : fmt(t.total + fee) + " — please confirm final total") + "*", "",
       "Name: " + name, "Phone: " + phone, "City: " + city, "Address: " + addr, "Payment: " + pay, "Age confirmed: 18+");
     if(gift) lines.push("Gift order: Yes — please add a free gift note and extra discreet wrapping");
-    window.open("https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent(lines.join("\n")), "_blank");
-    showToast("Opening WhatsApp with your order…");
+    function openWhatsApp(){
+      window.open("https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent(lines.join("\n")), "_blank");
+      showToast("Opening WhatsApp with your order…");
+    }
+    /* Save the order on the server first so the owner sees it in the
+       panel and the customer gets an order code — but WhatsApp NEVER
+       waits on the server: if the save fails or takes too long, the
+       WhatsApp order opens exactly as it always has. */
+    if(serverConfigured()){
+      var orderPayload = {
+        name: name, phone: phone, city: city, address: addr, payment: pay,
+        items: Object.keys(cart).map(function(k){ return { id: keyId(k), qty: cart[k], option: keyOpt(k) || null }; })
+      };
+      var orderSettled = false;
+      var finishOrder = function(res){
+        if(orderSettled) return; orderSettled = true;
+        if(res && res.code) lines.splice(1, 0, "Order: " + res.code);
+        openWhatsApp();
+      };
+      window.VaporaServer.placeOrder(orderPayload).then(finishOrder).catch(function(){ finishOrder(null); });
+      setTimeout(function(){ finishOrder(null); }, 6500);
+    } else {
+      openWhatsApp();
+    }
   });
 
   /* Age gate */
@@ -2663,6 +2929,7 @@
     if(revToggle){
       var rid = revToggle.getAttribute("data-reviews");
       openReviews[rid] = !openReviews[rid];
+      if(openReviews[rid]) fetchServerReviews(rid);
       renderProducts();
       return;
     }
@@ -2996,6 +3263,7 @@
   }
   function openProduct(id, isLanding){
     var p = byId(id); if(!p) return;
+    fetchServerReviews(id);
     if(isLanding){
       landingId = id;
       try { window.sessionStorage.setItem("vapora_landing", id); } catch(e){}
@@ -3346,88 +3614,65 @@
     var lo = new Date(); lo.setDate(lo.getDate() + 1 + transit[0]);
     var hi = new Date(); hi.setDate(hi.getDate() + 2 + transit[1]);
     function fd(d){ return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }); }
-    if(est){
-      est.hidden = false;
-      est.textContent = "Get it by " + fd(hi) + " — estimated delivery between " + fd(lo) + " and " + fd(hi) + " (dispatch in 24–48 hrs, then " + transit[0] + "–" + transit[1] + " working days to " + city + ").";
+    function localTrack(){
+      if(est){
+        est.hidden = false;
+        est.textContent = "Get it by " + fd(hi) + " — estimated delivery between " + fd(lo) + " and " + fd(hi) + " (dispatch in 24–48 hrs, then " + transit[0] + "–" + transit[1] + " working days to " + city + ").";
+      }
+      msg.className = "verify-msg ok";
+      msg.textContent = "✓ Opening WhatsApp with your tracking request — just press send there.";
+      window.open("https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent("Assalam-o-Alaikum! I want to track my order. I ordered from this number: " + phone + ". My city is " + city + " — the site showed my estimated delivery as " + fd(lo) + " to " + fd(hi) + ". Please share my parcel and rider status."), "_blank");
     }
-    msg.className = "verify-msg ok";
-    msg.textContent = "✓ Opening WhatsApp with your tracking request — just press send there.";
-    window.open("https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent("Assalam-o-Alaikum! I want to track my order. I ordered from this number: " + phone + ". My city is " + city + " — the site showed my estimated delivery as " + fd(lo) + " to " + fd(hi) + ". Please share my parcel and rider status."), "_blank");
+    /* VAPORA Rewards balance for this number, from the server — shown
+       only when the server actually reports points; otherwise the
+       tracking result above stands exactly as today */
+    function rewardsLine(){
+      if(!serverConfigured() || !est) return;
+      window.VaporaServer.getRewards(phone).then(function(rw){
+        if(rw && rw.points > 0){
+          est.hidden = false;
+          est.textContent += " ★ VAPORA Rewards: " + rw.points + " points from " + rw.orders + " order" + (rw.orders === 1 ? "" : "s") + " — Rs " + rw.points + " off your next order.";
+        }
+      }).catch(function(){});
+    }
+    /* server first: if this number has orders saved on the server, show
+       their real codes and statuses; any failure (or no server orders)
+       falls back to the local estimate + WhatsApp flow above */
+    if(serverConfigured()){
+      window.VaporaServer.trackOrders(phone).then(function(list){
+        if(list && list.length){
+          if(est){
+            est.hidden = false;
+            est.textContent = "Your orders: " + list.map(function(o){ return o.code + " — " + o.status; }).join(" · ");
+          }
+          msg.className = "verify-msg ok";
+          msg.textContent = "✓ Found " + list.length + " order" + (list.length > 1 ? "s" : "") + " for this number — opening WhatsApp with your tracking request, just press send there.";
+          window.open("https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent("Assalam-o-Alaikum! I want to track my order " + list[0].code + ". I ordered from this number: " + phone + ". My city is " + city + " — the site showed my estimated delivery as " + fd(lo) + " to " + fd(hi) + ". Please share my parcel and rider status."), "_blank");
+          rewardsLine();
+        } else {
+          localTrack();
+          rewardsLine();
+        }
+      }).catch(function(){ localTrack(); rewardsLine(); });
+    } else {
+      localTrack();
+    }
   });
 
   /* ================= Owner admin — hidden © button in the footer's last line ================= */
-  /* One fixed admin password works on every device. Only its SHA-256 hash
-     lives in this file — the password itself is never written here, and no
-     password is read from or saved to the browser, so the panel can never
-     offer to set, change or reset it. A stale password key left in
-     localStorage by an older version of this page is removed, not read. */
+  /* The panel unlocks ONLY through the server-side Supabase login: the
+     password is checked on the server (vapora_admin_login) and the panel
+     session is the server-issued token. No password, and no password
+     verifier of any kind, lives in this file or in the browser, so there
+     is nothing here for a visitor to crack. If the server cannot be
+     reached, the panel stays locked — the storefront itself is
+     unaffected and keeps running on the built-in catalog. A stale
+     password key left in localStorage by an older version of this page
+     is removed, not read. */
   try { window.localStorage.removeItem("vapora_admin_auth_v1"); } catch(e) {}
-  var ADMIN_PW_SHA256 = "9ea338953f5d4fe4b6686dbd21b639ae4d655e23b69192acd5fd85e48557cbac";
-  function sha256Hex(str){
-    if(window.crypto && window.crypto.subtle && window.crypto.subtle.digest && window.TextEncoder){
-      return window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(str)).then(function(buf){
-        return Array.prototype.map.call(new Uint8Array(buf), function(b){ return ("0" + b.toString(16)).slice(-2); }).join("");
-      });
-    }
-    return Promise.resolve(sha256HexFallback(str));
-  }
-  /* compact pure-JS SHA-256, used only where Web Crypto is unavailable */
-  function sha256HexFallback(ascii){
-    function rr(v, a){ return (v >>> a) | (v << (32 - a)); }
-    var maxWord = Math.pow(2, 32), result = "";
-    var words = [], asciiBitLength = ascii.length * 8;
-    var hash = sha256HexFallback.h = sha256HexFallback.h || [], k = sha256HexFallback.k = sha256HexFallback.k || [];
-    var primeCounter = k.length, isComposite = {};
-    for(var candidate = 2; primeCounter < 64; candidate++){
-      if(!isComposite[candidate]){
-        for(var i = 0; i < 313; i += candidate) isComposite[i] = candidate;
-        hash[primeCounter] = (Math.pow(candidate, 0.5) * maxWord) | 0;
-        k[primeCounter++] = (Math.pow(candidate, 1 / 3) * maxWord) | 0;
-      }
-    }
-    ascii += "\x80";
-    while(ascii.length % 64 - 56) ascii += "\x00";
-    for(var i2 = 0; i2 < ascii.length; i2++){
-      var j = ascii.charCodeAt(i2);
-      if(j >> 8) return sha256HexFallback(unescape(encodeURIComponent(ascii)));
-      words[i2 >> 2] |= j << ((3 - i2) % 4) * 8;
-    }
-    words[words.length] = ((asciiBitLength / maxWord) | 0);
-    words[words.length] = asciiBitLength;
-    for(var j2 = 0; j2 < words.length;){
-      var w = words.slice(j2, j2 += 16), oldHash = hash;
-      hash = hash.slice(0, 8);
-      for(var i3 = 0; i3 < 64; i3++){
-        var w15 = w[i3 - 15], w2 = w[i3 - 2];
-        var a = hash[0], e = hash[4];
-        var temp1 = hash[7]
-          + (rr(e, 6) ^ rr(e, 11) ^ rr(e, 25))
-          + ((e & hash[5]) ^ ((~e) & hash[6]))
-          + k[i3]
-          + (w[i3] = (i3 < 16) ? w[i3] : (
-              w[i3 - 16]
-              + (rr(w15, 7) ^ rr(w15, 18) ^ (w15 >>> 3))
-              + w[i3 - 7]
-              + (rr(w2, 17) ^ rr(w2, 19) ^ (w2 >>> 10))
-            ) | 0);
-        var temp2 = (rr(a, 2) ^ rr(a, 13) ^ rr(a, 22))
-          + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
-        hash = [(temp1 + temp2) | 0].concat(hash);
-        hash[4] = (hash[4] + temp1) | 0;
-      }
-      for(var i4 = 0; i4 < 8; i4++) hash[i4] = (hash[i4] + oldHash[i4]) | 0;
-    }
-    for(var i5 = 0; i5 < 8; i5++){
-      for(var j3 = 3; j3 + 1; j3--){
-        var b = (hash[i5] >> (j3 * 8)) & 255;
-        result += ((b < 16) ? "0" : "") + b.toString(16);
-      }
-    }
-    return result;
-  }
   var adminModal = document.getElementById("adminModal");
   var adminAuthed = false;
-  try { adminAuthed = window.sessionStorage.getItem("vapora_admin_session") === "1"; } catch(e) {}
+  try { adminAuthed = window.sessionStorage.getItem("vapora_admin_session") === "1" && serverAdminActive(); } catch(e) { adminAuthed = false; }
   function setAdminSession(){
     adminAuthed = true;
     try { window.sessionStorage.setItem("vapora_admin_session", "1"); } catch(e) {}
@@ -3449,7 +3694,11 @@
     renderDynamic();
     return savedOk;
   }
+  /* "login" = unlock with the existing password; "setpw" = first run on
+     the server, where no admin password exists yet and the owner sets one */
+  var adminAuthMode = "login";
   function showAdminAuth(){
+    adminAuthMode = "login";
     document.getElementById("adminPanel").hidden = true;
     document.getElementById("adminAuth").hidden = false;
     document.getElementById("adminAuthText").textContent = "Enter the admin password to manage the store.";
@@ -3458,6 +3707,23 @@
     msg.className = "rate-msg"; msg.textContent = "";
     document.getElementById("adminPw").value = "";
     setTimeout(function(){ document.getElementById("adminPw").focus(); }, 60);
+    /* with the server live, a first-run panel (no password set on the
+       server yet) goes straight to the set-password form */
+    if(serverConfigured()){
+      window.VaporaServer.adminStatus().then(function(st){
+        if(st && !st.password_set && !adminAuthed && !adminModal.hidden && adminAuthMode === "login") showAdminSetPw();
+      }).catch(function(){});
+    }
+  }
+  function showAdminSetPw(){
+    adminAuthMode = "setpw";
+    document.getElementById("adminPanel").hidden = true;
+    document.getElementById("adminAuth").hidden = false;
+    document.getElementById("adminAuthText").textContent = "No admin password is set on the server yet. Set the owner password now (at least 8 characters) — from then on it is checked on the server and works on every device.";
+    document.getElementById("adminAuthBtn").textContent = "Set Password & Open Panel";
+    var msg = document.getElementById("adminAuthMsg");
+    msg.className = "rate-msg"; msg.textContent = "";
+    setTimeout(function(){ document.getElementById("adminPw").focus(); }, 60);
   }
   function showAdminPanel(){
     document.getElementById("adminAuth").hidden = true;
@@ -3465,7 +3731,13 @@
     document.getElementById("adminWa").value = WHATSAPP_NUMBER;
     var sm = document.getElementById("adminSetMsg");
     sm.className = "rate-msg"; sm.textContent = "";
+    /* sync note: panel sessions are always server sessions (the panel
+       only unlocks through the server login), so this stays hidden; it
+       is kept for the case a session token is lost mid-session */
+    var sn = document.getElementById("adminSyncNote");
+    if(sn) sn.hidden = !(serverConfigured() && !serverAdminActive());
     renderAdmin();
+    if(serverAdminActive()) syncAdminFromServer();
   }
   function openAdmin(){
     adminModal.hidden = false;
@@ -3481,23 +3753,67 @@
   adminModal.addEventListener("click", function(e){ if(e.target === adminModal) closeAdmin(); });
   document.addEventListener("keydown", function(e){ if(e.key === "Escape" && !adminModal.hidden) closeAdmin(); });
 
+  /* the panel has NO offline or local login: without a reachable server
+     there is nothing to check the password against, so it stays locked
+     and says why (the storefront keeps working regardless) */
+  function adminServerUnreachable(){
+    var msg = document.getElementById("adminAuthMsg");
+    msg.className = "rate-msg bad";
+    msg.textContent = "Server unreachable — the admin panel can only be unlocked through the secure server login. Please check your connection and try again.";
+  }
   function tryAdminAuth(){
     var msg = document.getElementById("adminAuthMsg");
     var pw = document.getElementById("adminPw").value;
-    msg.className = "rate-msg"; msg.textContent = "Checking…";
-    sha256Hex(pw).then(function(hex){
-      if(hex === ADMIN_PW_SHA256){
-        setAdminSession();
-        showAdminPanel();
-        showToast("Welcome back, owner");
-      } else {
+    /* first run on the server: set the owner password */
+    if(adminAuthMode === "setpw" && serverConfigured()){
+      if(pw.length < 8){
         msg.className = "rate-msg bad";
-        msg.textContent = "Wrong password — please try again.";
+        msg.textContent = "Password must be at least 8 characters.";
+        return;
       }
-    }).catch(function(){
-      msg.className = "rate-msg bad";
-      msg.textContent = "Wrong password — please try again.";
-    });
+      msg.className = "rate-msg"; msg.textContent = "Setting password…";
+      window.VaporaServer.adminSetPassword(pw).then(function(r){
+        if(r && r.token){
+          adminAuthMode = "login";
+          setAdminSession();
+          showAdminPanel();
+          showToast("Welcome back, owner");
+        } else {
+          adminAuthMode = "login";
+          showAdminAuth();
+          var m2 = document.getElementById("adminAuthMsg");
+          m2.className = "rate-msg bad";
+          m2.textContent = "That password could not be set — a password may already exist on the server. Try unlocking with it instead.";
+        }
+      }).catch(function(){
+        msg.className = "rate-msg bad";
+        msg.textContent = "Server unreachable — please try again.";
+      });
+      return;
+    }
+    /* live path: the password is checked ON THE SERVER */
+    if(serverConfigured()){
+      msg.className = "rate-msg"; msg.textContent = "Checking…";
+      window.VaporaServer.adminStatus().then(function(st){
+        if(!st){ adminServerUnreachable(); return; } /* no server answer → panel stays locked */
+        if(!st.password_set){ showAdminSetPw(); return; }
+        window.VaporaServer.adminLogin(pw).then(function(r){
+          if(r && r.token){
+            setAdminSession();
+            showAdminPanel();
+            showToast("Welcome back, owner");
+          } else {
+            msg.className = "rate-msg bad";
+            msg.textContent = "Wrong password — please try again.";
+          }
+        }).catch(function(){
+          msg.className = "rate-msg bad";
+          msg.textContent = "Wrong password — please try again.";
+        });
+      }).catch(function(){ adminServerUnreachable(); });
+      return;
+    }
+    adminServerUnreachable();
   }
   document.getElementById("adminAuthBtn").addEventListener("click", tryAdminAuth);
   document.getElementById("adminPw").addEventListener("keydown", function(e){ if(e.key === "Enter") tryAdminAuth(); });
@@ -3578,11 +3894,13 @@
         if(vi >= 0){
           vp.optOut.splice(vi, 1);
           persistAdmin(); renderAdmin();
+          pushProductPatch(vp, { options: serverOptionsFor(vp) });
           showToast(vname + " is back in stock — " + vp.name);
         } else {
           vp.optOut.push(vname);
           purgeVariant(vp, vname);
           persistAdmin(); renderAdmin();
+          pushProductPatch(vp, { options: serverOptionsFor(vp) });
           showToast(vname + " marked out of stock — " + vp.name);
         }
         return;
@@ -3599,6 +3917,7 @@
       purgeVariant(vp, vname);
       if(!vp.options.length){ vp.options = null; vp.optImgs = null; vp.optOut = []; }
       persistAdmin(); renderAdmin();
+      pushProductPatch(vp, { options: serverOptionsFor(vp) });
       showToast("Deleted " + vname + " — " + vp.name);
       return;
     }
@@ -3621,6 +3940,7 @@
       p.stock = row.querySelector('[data-af="stock"]').value;
       persistAdmin();
       renderAdmin();
+      pushProductPatch(p, { pmin: p.pmin, pmax: p.pmax, badge: p.badge, stock: p.stock });
       showToast("Saved: " + p.name);
       return;
     }
@@ -3628,6 +3948,7 @@
       p.hidden = !p.hidden;
       persistAdmin();
       renderAdmin();
+      pushProductPatch(p, { hidden: !!p.hidden });
       showToast(p.hidden ? "Hidden from shop: " + p.name : "Back in shop: " + p.name);
       return;
     }
@@ -3644,6 +3965,11 @@
       persistAdmin();
       renderCart();
       renderAdmin();
+      if(serverAdminActive()){
+        window.VaporaServer.adminDeleteProduct(id).then(function(r){
+          if(r) verifyAdminCatalog();
+        }).catch(function(){});
+      }
       showToast("Deleted: " + p.name);
     }
   });
@@ -3792,6 +4118,35 @@
     msg.className = "rate-msg ok";
     msg.textContent = "✓ Published — " + name + " is now live at the top of the shop grid.";
     showToast("Product published: " + name);
+    /* with a server session, the same product (photo included) is also
+       published to the server so every visitor sees it — verified by
+       reading the server catalog back; if the server copy is not there,
+       the owner is told it is on this device only for now */
+    if(serverAdminActive()){
+      var serverDoc = {
+        id: np.id, name: np.name, pmin: np.pmin, pmax: np.pmax, stock: np.stock,
+        badge: np.badge, hidden: false, cat: np.cat, options: [],
+        flavor: np.flavor, spec: np.spec, desc: np.desc, specs: np.specs,
+        tags: np.tags, optLabel: np.optLabel, img: np.img, alt: np.alt, gallery: null
+      };
+      window.VaporaServer.adminAddProduct(serverDoc).then(function(row){
+        if(!row){ markAddDeviceOnly(); return; }
+        window.VaporaServer.adminGetCatalog().then(function(rows){
+          if(rows && rows.length){
+            applyServerCatalog(rows);
+            persistAdmin();
+            renderAdmin();
+            if(!byId(np.id)) markAddDeviceOnly();
+          } else {
+            markAddDeviceOnly();
+          }
+        }).catch(function(){ markAddDeviceOnly(); });
+      }).catch(function(){ markAddDeviceOnly(); });
+      function markAddDeviceOnly(){
+        msg.className = "rate-msg bad";
+        msg.textContent = "✓ Published on this device — the server copy did not go through, so other visitors do not see " + name + " yet. Check your connection and publish again.";
+      }
+    }
   });
 
   document.getElementById("adminWaSave").addEventListener("click", function(){
@@ -3806,6 +4161,22 @@
     renderAdmin();
     msg.className = "rate-msg ok";
     msg.textContent = "✓ WhatsApp order number saved — all order buttons now use " + num + ".";
+    /* with a server session, the number is saved to the server settings
+       too (so every visitor's order buttons use it), verified by reading
+       the settings back */
+    if(serverAdminActive()){
+      window.VaporaServer.adminUpdateSettings({ whatsapp: num }).then(function(){
+        return window.VaporaServer.adminGetSettings();
+      }).then(function(st){
+        if(!st || String(st.whatsapp || "") !== num){
+          msg.className = "rate-msg bad";
+          msg.textContent = "Saved on this device — the server copy did not go through, so other visitors still see the old number. Check your connection and save again.";
+        }
+      }).catch(function(){
+        msg.className = "rate-msg bad";
+        msg.textContent = "Saved on this device — the server copy did not go through, so other visitors still see the old number. Check your connection and save again.";
+      });
+    }
   });
   var adminResetArm = false;
   document.getElementById("adminReset").addEventListener("click", function(){
@@ -3820,6 +4191,9 @@
     window.location.reload();
   });
   document.getElementById("adminLogout").addEventListener("click", function(){
+    if(serverAdminActive()){
+      try { window.VaporaServer.adminLogout(); } catch(e) {}
+    }
     adminAuthed = false;
     try { window.sessionStorage.removeItem("vapora_admin_session"); } catch(e) {}
     closeAdmin();
@@ -4136,6 +4510,127 @@
     btn.classList.add("on");
     renderVs(btn.getAttribute("data-vs"));
   });
+
+  /* ================= Supabase server sync =================
+     Everything below is inert while window.VAPORA_SUPABASE is empty or
+     the server cannot be reached: the store then behaves exactly like
+     the plain static store (built-in catalog, device-local reviews and
+     panel, WhatsApp-only orders). When the server answers, its catalog,
+     settings, reviews, orders and rewards win — panel edits, reviews
+     and orders then work for ALL visitors, not just this device. */
+  function serverConfigured(){
+    return !!(window.VaporaServer && window.VaporaServer.configured());
+  }
+  function serverAdminActive(){
+    return serverConfigured() && !!window.VaporaServer.getToken();
+  }
+  /* the full catalog as it was before the storefront merge dropped
+     server-hidden products — kept so the owner panel can bring them
+     back (with their built-in photos) after a server login */
+  var catalogBase = null;
+  function normalizeCatalog(){
+    PRODUCTS.forEach(function(p){
+      if(p.options && !p.options.length){ p.options = null; p.optOut = []; }
+      if(!p.optOut) p.optOut = [];
+    });
+  }
+  /* merge server rows over the fullest catalog we have: server prices,
+     stock, badge, hidden, options and text win; photos of built-in
+     products ALWAYS stay built-in (mergeServerCatalog guarantees it) */
+  function applyServerCatalog(rows){
+    var base = PRODUCTS.slice();
+    if(catalogBase){
+      catalogBase.forEach(function(bp){
+        if(!base.some(function(x){ return x.id === bp.id; })) base.push(bp);
+      });
+    }
+    PRODUCTS = window.VaporaServer.mergeServerCatalog(base, rows);
+    normalizeCatalog();
+  }
+  function applyWaLinks(){
+    var wf = document.getElementById("waFloat");
+    if(wf) wf.href = "https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent("Assalam-o-Alaikum! I want to order a vape. Please share the available flavors and prices.");
+    var vb = document.getElementById("vipBtn");
+    if(vb) vb.href = "https://wa.me/" + WHATSAPP_NUMBER + "?text=" + encodeURIComponent("Assalam-o-Alaikum! Please add me to the VAPORA Rewards program — I want points on my orders, discount on my next order, and VIP restock alerts.");
+  }
+  function rebuildRvSel(){
+    if(!rvSel) return;
+    var cur = rvSel.value;
+    rvSel.innerHTML = "";
+    PRODUCTS.forEach(function(p){
+      var o = document.createElement("option");
+      o.value = p.id; o.textContent = p.name;
+      rvSel.appendChild(o);
+    });
+    if(cur && byId(cur)) rvSel.value = cur;
+  }
+  /* per-option stock in the server shape: [{name, out}] */
+  function serverOptionsFor(p){
+    if(!p || !p.options) return [];
+    return p.options.map(function(o){ return { name: o, out: isOptOut(p, o) }; });
+  }
+  /* one panel edit → the matching server RPC, then the save is verified
+     by reading the whole server catalog back and merging it in */
+  function pushProductPatch(p, patch){
+    if(!serverAdminActive() || !p) return;
+    window.VaporaServer.adminUpdateProduct(p.id, patch).then(function(row){
+      if(row) verifyAdminCatalog();
+    }).catch(function(){});
+  }
+  function verifyAdminCatalog(){
+    if(!serverAdminActive()) return;
+    window.VaporaServer.adminGetCatalog().then(function(rows){
+      if(rows && rows.length){
+        applyServerCatalog(rows);
+        persistAdmin();
+        renderAdmin();
+        rebuildRvSel();
+      }
+    }).catch(function(){});
+  }
+  /* after a server login, pull the server's catalog + settings into the
+     panel (hidden products included — the admin catalog has them all) */
+  function syncAdminFromServer(){
+    if(!serverAdminActive()) return;
+    window.VaporaServer.adminGetCatalog().then(function(rows){
+      if(rows && rows.length){
+        applyServerCatalog(rows);
+        persistAdmin();
+        renderAdmin();
+        rebuildRvSel();
+      }
+    }).catch(function(){});
+    window.VaporaServer.adminGetSettings().then(function(st){
+      var wa = st && st.whatsapp;
+      if(typeof wa === "string" && /^[0-9]{10,15}$/.test(wa) && wa !== WHATSAPP_NUMBER){
+        WHATSAPP_NUMBER = wa;
+        document.getElementById("adminWa").value = wa;
+        applyWaLinks();
+        persistAdmin();
+      }
+    }).catch(function(){});
+  }
+  /* on load (loadAdminStore above has already run): fetch the server
+     storefront and merge it over the catalog, apply the server settings,
+     then re-render. A failed fetch changes NOTHING. */
+  if(serverConfigured()){
+    window.VaporaServer.getStorefront().then(function(sf){
+      if(!sf || !sf.products || !sf.products.length) return;
+      if(!catalogBase) catalogBase = PRODUCTS;
+      PRODUCTS = window.VaporaServer.mergeServerCatalog(PRODUCTS, sf.products);
+      normalizeCatalog();
+      var wa = sf.settings && sf.settings.whatsapp;
+      if(typeof wa === "string" && /^[0-9]{10,15}$/.test(wa)){
+        WHATSAPP_NUMBER = wa;
+        applyWaLinks();
+      }
+      rebuildRvSel();
+      renderProducts();
+      renderCart();
+      renderWishlist();
+      renderDynamic();
+    }).catch(function(){});
+  }
 
   /* render every dynamic section; also re-run when the owner panel saves */
   function renderDynamic(){
